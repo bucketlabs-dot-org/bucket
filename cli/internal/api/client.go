@@ -40,23 +40,26 @@ type DeleteResponse struct {
 type DownloadAuthResponse struct {
 	DownloadURL string `json:"download_url"`
 	Filename    string `json:"filename"`
+	IsEncrypted bool   `json:"is_encrypted"`
 }
 
 type FileInfo struct {
-	ID        string `json:"id"`
-	Filename  string `json:"filename"`
-	SizeBytes int64  `json:"size_bytes"`
-	TinyCode  string `json:"tiny_code"`
-	ExpiresAt string `json:"expires_at"`
-	SecretKey string `json:"download_secret_hash"`
+	ID          string `json:"id"`
+	Filename    string `json:"filename"`
+	SizeBytes   int64  `json:"size_bytes"`
+	TinyCode    string `json:"tiny_code"`
+	ExpiresAt   string `json:"expires_at"`
+	SecretKey   string `json:"download_secret_hash"`
+	IsEncrypted bool   `json:"is_encrypted"`
 }
 
 type UploadInitResponse struct {
-	FileID    string `json:"file_id"`
-	UploadURL string `json:"upload_url"`
-	TinyCode  string `json:"tiny_code"`
-	Secret    string `json:"secret"`
-	ExpiresAt string `json:"expires_at"`
+	FileID      string `json:"file_id"`
+	UploadURL   string `json:"upload_url"`
+	TinyCode    string `json:"tiny_code"`
+	Secret      string `json:"secret"`
+	ExpiresAt   string `json:"expires_at"`
+	IsEncrypted bool   `json:"is_encrypted"`
 }
 
 type TwoFARequiredError struct{}
@@ -110,10 +113,16 @@ func (c *Client) attachAuth(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 }
 
-func (c *Client) RequestUpload(filename string, size int64) (*UploadInitResponse, error) {
-	payload := fmt.Sprintf(`{"filename":"%s","size_bytes":%d}`, filename, size)
+// RequestUpload initializes an upload with the requested client-side encryption mode.
+func (c *Client) RequestUpload(filename string, size int64, isEncrypted bool) (*UploadInitResponse, error) {
+	payload := map[string]interface{}{
+		"filename":     filename,
+		"size_bytes":   size,
+		"is_encrypted": isEncrypted,
+	}
+	body, _ := json.Marshal(payload)
 
-	req, _ := http.NewRequest("POST", c.baseURL+"/v1/upload/request", bytes.NewBuffer([]byte(payload)))
+	req, _ := http.NewRequest("POST", c.baseURL+"/v1/upload/request", bytes.NewBuffer(body))
 	c.attachAuth(req)
 
 	resp, err := c.http.Do(req)
@@ -134,23 +143,12 @@ func (c *Client) RequestUpload(filename string, size int64) (*UploadInitResponse
 	return &out, nil
 }
 
-func (c *Client) UploadFile(url, localPath string) error {
-	f, err := os.Open(localPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	stat, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	size := stat.Size()
-
-	req, _ := http.NewRequest("PUT", url, f)
+// UploadBytes uploads raw bytes (used for encrypted data)
+func (c *Client) UploadBytes(url string, data []byte) error {
+	req, _ := http.NewRequest("PUT", url, bytes.NewReader(data))
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.ContentLength = size
-	req.Header.Set("Content-Length", fmt.Sprintf("%d", size))
+	req.ContentLength = int64(len(data))
+	req.Header.Set("Content-Length", fmt.Sprintf("%d", len(data)))
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -206,7 +204,8 @@ func (c *Client) CleanupFailedUpload(fileID string) error {
 	return nil
 }
 
-func (c *Client) AuthDownload(tiny, secret string) (string, string, error) {
+// AuthDownload returns download URL, filename, and whether file is E2E encrypted
+func (c *Client) AuthDownload(tiny, secret string) (string, string, bool, error) {
 	body := fmt.Sprintf(`{"tiny":"%s","secret":"%s"}`, tiny, secret)
 
 	req, _ := http.NewRequest("POST", c.baseURL+"/v1/download/auth", bytes.NewBuffer([]byte(body)))
@@ -214,21 +213,18 @@ func (c *Client) AuthDownload(tiny, secret string) (string, string, error) {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
-		return "", "", fmt.Errorf("auth failed: %s", b)
+		return "", "", false, fmt.Errorf("auth failed: %s", b)
 	}
 
-	var out struct {
-		DownloadURL string `json:"download_url"`
-		Filename    string `json:"filename"`
-	}
+	var out DownloadAuthResponse
 	json.NewDecoder(resp.Body).Decode(&out)
-	return out.DownloadURL, out.Filename, nil
+	return out.DownloadURL, out.Filename, out.IsEncrypted, nil
 }
 
 func (c *Client) DownloadFile(url string, suggestedFilename string) (string, error) {
@@ -257,6 +253,22 @@ func (c *Client) DownloadFile(url string, suggestedFilename string) (string, err
 
 	_, err = io.Copy(out, resp.Body)
 	return filename, err
+}
+
+// DownloadBytes downloads file and returns raw bytes (for encrypted files)
+func (c *Client) DownloadBytes(url string) ([]byte, error) {
+	resp, err := c.http.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("download failed: %s", b)
+	}
+
+	return io.ReadAll(resp.Body)
 }
 
 func (c *Client) DeleteFile(tiny string) error {
