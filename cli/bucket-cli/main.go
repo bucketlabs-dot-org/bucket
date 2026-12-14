@@ -11,13 +11,14 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	
+
 	"golang.org/x/term"
 
 	"github.com/google/uuid"
 
 	"github.com/bucketlabs-dot-org/bucket/cli/internal/api"
 	"github.com/bucketlabs-dot-org/bucket/cli/internal/config"
+	"github.com/bucketlabs-dot-org/bucket/cli/internal/crypto"
 )
 
 func main() {
@@ -47,15 +48,28 @@ func main() {
 	case "login":
 		handleLogin(cfg)
 		return
-	case "logout": 
+	case "logout":
 		handleLogout(cfg)
-		return 
+		return
 	case "push":
 		if len(os.Args) < 3 {
 			fmt.Println("Usage: bucket push <file>")
 			return
 		}
-		handlePush(cfg, os.Args[2])
+		filepath := ""
+		encrypt := false
+		for i := 2; i < len(os.Args); i++ {
+			if os.Args[i] == "--encrypt" || os.Args[i] == "-e" {
+				encrypt = true
+			} else {
+				filepath = os.Args[i]
+			}
+		}
+		if filepath == "" {
+			fmt.Println("Usage: bucket push <file>")
+			return
+		}
+		handlePush(cfg, filepath, encrypt)
 		return
 	case "pull":
 		if len(os.Args) < 3 {
@@ -78,6 +92,7 @@ func main() {
 //  LOGIN/LOGOUT
 // ------------------------------------------------------------
 //
+
 func handleLogout(cfg *config.Config) {
 	if cfg.APIKey == "" {
 		fmt.Println("You are not currently logged in.")
@@ -91,7 +106,6 @@ func handleLogout(cfg *config.Config) {
 
 	deleteJson()
 }
-
 
 func handleLogin(cfg *config.Config) {
 	if cfg.APIKey != "" {
@@ -120,10 +134,9 @@ func handleLogin(cfg *config.Config) {
 
 	// --- 2FA FLOW ---
 	var apiKey string
-	var err error
 	var otpCode string
 
-	apiKey, err = client.Login(email, password, otpCode)
+	apiKey, err := client.Login(email, password, otpCode)
 
 	if err != nil {
 		if _, ok := err.(*api.TwoFARequiredError); ok {
@@ -146,12 +159,12 @@ func handleLogin(cfg *config.Config) {
 	fmt.Println("API Key:", apiKey)
 }
 
+//
+// ------------------------------------------------------------
+//  ACCOUNT
+// ------------------------------------------------------------
+//
 
-//
-// ------------------------------------------------------------
-//  ACCOUNT 
-// ------------------------------------------------------------
-//
 func handleAccount(cfg *config.Config) {
 	if cfg.APIKey == "" {
 		fmt.Println("Not logged in. Run: bucket login")
@@ -185,86 +198,144 @@ func handleAccount(cfg *config.Config) {
 
 //
 // ------------------------------------------------------------
-//  PUSH
+//  PUSH (optional client-side encryption)
 // ------------------------------------------------------------
 //
-func handlePush(cfg *config.Config, filepath string) {
-    if cfg.APIKey == "" {
-        fmt.Println("Not logged in. Run: bucket account")
-        return
-    }
 
-    stat, err := os.Stat(filepath)
-    if err != nil {
-        fmt.Println("File error:", err)
-        return
-    }
+func handlePush(cfg *config.Config, filepath string, encrypt bool) {
+	if cfg.APIKey == "" {
+		fmt.Println("Not logged in. Run: bucket account")
+		return
+	}
 
-    client := api.New(cfg)
+	stat, err := os.Stat(filepath)
+	if err != nil {
+		fmt.Println("File error:", err)
+		return
+	}
 
-    uploadInit, err := client.RequestUpload(stat.Name(), stat.Size())
-    if err != nil {
-        fmt.Println("Upload failed:", err)
-        return
-    }
+	client := api.New(cfg)
 
-    // Setup interrupt handler for cleanup
-    sigChan := make(chan os.Signal, 1)
-    signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-    
-    uploadDone := make(chan error, 1)
-    spinnerDone := make(chan bool)
-    fileID := uploadInit.FileID
+	uploadSize := stat.Size()
+	if encrypt {
+		uploadSize += int64(crypto.EncryptedOverhead)
+	}
 
-    // Cleanup function
-    cleanup := func() {
-        fmt.Println("\n\n⚠️  Upload interrupted. Cleaning up...")
-        if err := client.CleanupFailedUpload(fileID); err != nil {
-            fmt.Println("Warning: Failed to cleanup incomplete upload:", err)
-        } else {
-            fmt.Println("✓ Incomplete upload removed")
-        }
-    }
+	// Request upload with encryption flag
+	uploadInit, err := client.RequestUpload(stat.Name(), uploadSize, encrypt)
+	if err != nil {
+		fmt.Println("Upload failed:", err)
+		return
+	}
 
-    // Start spinner
-    go showSpinner(spinnerDone, "Uploading...")
+	// Setup interrupt handler for cleanup
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-    // Upload in goroutine
-    go func() {
-        uploadDone <- client.UploadFile(uploadInit.UploadURL, filepath)
-    }()
+	uploadDone := make(chan error, 1)
+	spinnerDone := make(chan bool)
+	fileID := uploadInit.FileID
 
-    // Wait for upload or interrupt
-    select {
-    case err := <-uploadDone:
-        spinnerDone <- true // Stop spinner
-        signal.Stop(sigChan)
-        if err != nil {
-            fmt.Println("Upload failed:", err)
-            cleanup()
-            return
-        }
-    case <-sigChan:
-        spinnerDone <- true // Stop spinner
-        cleanup()
-        os.Exit(130) // Standard exit code for SIGINT
-    }
+	// Cleanup function
+	cleanup := func() {
+		fmt.Println("\n\n⚠️  Upload interrupted. Cleaning up...")
+		if err := client.CleanupFailedUpload(fileID); err != nil {
+			fmt.Println("Warning: Failed to cleanup incomplete upload:", err)
+		} else {
+			fmt.Println("✓ Incomplete upload removed")
+		}
+	}
 
-    // VERIFY UPLOAD SUCCESS
-    fmt.Print("⏳ Verifying upload...")
-    err = client.VerifyUpload(uploadInit.FileID)
-    if err != nil {
-        fmt.Println("\n❌ Upload verification failed:", err)
-        fmt.Println("The file was not pushed. Please try again")
-        cleanup()
-        return
-    }
+	// Start spinner
+	message := "Uploading..."
+	if encrypt {
+		message = "Encrypting & Uploading..."
+	}
+	go showSpinner(spinnerDone, message)
 
-    fmt.Println("\n\n\t   ✓ Upload complete!\n")
-    fmt.Println("    bID: ", uploadInit.TinyCode)
-    fmt.Println("   bURL: ", "api.bucketlabs.org"+"/d/"+uploadInit.TinyCode)
-    fmt.Println(" Secret: ", uploadInit.Secret)
-    fmt.Println("Expires: ", uploadInit.ExpiresAt)
+	// Upload in goroutine
+	go func() {
+		if encrypt {
+			uploadDone <- uploadEncrypted(client, uploadInit, filepath)
+		} else {
+			uploadDone <- uploadPlain(client, uploadInit, filepath)
+		}
+	}()
+
+	// Wait for upload or interrupt
+	select {
+	case err := <-uploadDone:
+		spinnerDone <- true // Stop spinner
+		signal.Stop(sigChan)
+		if err != nil {
+			fmt.Println("Upload failed:", err)
+			cleanup()
+			return
+		}
+	case <-sigChan:
+		spinnerDone <- true // Stop spinner
+		cleanup()
+		os.Exit(130) // Standard exit code for SIGINT
+	}
+
+	// VERIFY UPLOAD SUCCESS
+	fmt.Print("⏳ Verifying upload            ")
+	err = client.VerifyUpload(uploadInit.FileID)
+	if err != nil {
+		fmt.Println("\n❌ Upload verification failed:", err)
+		fmt.Println("The file was not pushed. Please try again")
+		cleanup()
+		return
+	}
+
+	fmt.Println("\n\n\t   ✓ Upload complete!\n")
+	if encrypt {
+		fmt.Println("    🔒 Encrypted on this device (AES-256-GCM)")
+	} else {
+		fmt.Println("    ⚠️  Uploaded without client-side encryption")
+	}
+	fmt.Println("    bID: ", uploadInit.TinyCode)
+	fmt.Println("   bURL: ", "api.bucketlabs.org"+"/d/"+uploadInit.TinyCode)
+	fmt.Println(" Secret: ", uploadInit.Secret)
+	fmt.Println("Expires: ", uploadInit.ExpiresAt)
+
+	if encrypt {
+		fmt.Println("\n⚠️  Save this secret! It is required to download and decrypt the file.")
+	} else {
+		fmt.Println("\nSave this secret to authorize downloads. The file is stored without client-side encryption.")
+	}
+}
+
+func uploadPlain(client *api.Client, uploadInit *api.UploadInitResponse, filepath string) error {
+	data, err := os.ReadFile(filepath)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	return client.UploadBytes(uploadInit.UploadURL, data)
+}
+
+// uploadEncrypted reads file, encrypts it, and uploads the ciphertext
+func uploadEncrypted(client *api.Client, uploadInit *api.UploadInitResponse, filepath string) error {
+	// Read file
+	plaintext, err := os.ReadFile(filepath)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+
+	// Derive key from server-provided secret
+	key, err := crypto.DeriveKey(uploadInit.Secret)
+	if err != nil {
+		return fmt.Errorf("failed to derive key: %w", err)
+	}
+
+	// Encrypt
+	ciphertext, err := crypto.Encrypt(plaintext, key)
+	if err != nil {
+		return fmt.Errorf("encryption failed: %w", err)
+	}
+
+	// Upload encrypted bytes
+	return client.UploadBytes(uploadInit.UploadURL, ciphertext)
 }
 
 //
@@ -272,61 +343,103 @@ func handlePush(cfg *config.Config, filepath string) {
 //  DELETE
 // ------------------------------------------------------------
 //
-func handleDelete(cfg *config.Config, tiny string) {
-    client := api.New(cfg)
 
-    if err := client.DeleteFile(tiny); err != nil {
+func handleDelete(cfg *config.Config, tiny string) {
+	client := api.New(cfg)
+
+	if err := client.DeleteFile(tiny); err != nil {
 		if strings.Contains(err.Error(), "invalid subscription") {
 			fmt.Println("Error: Unauthorized.\nTo manage your subscription, visit: https://bucketlabs.org/auth")
 		} else {
 			fmt.Println("Error:", err)
 		}
-        return
-    }
+		return
+	}
 
-    fmt.Println("Deleted:", tiny)
+	fmt.Println("Deleted:", tiny)
 }
 
 //
 // ------------------------------------------------------------
-//  PULL
+//  PULL (with automatic E2E decryption)
 // ------------------------------------------------------------
 //
+
 func handlePull(cfg *config.Config, tinyURL string) {
-    tiny := api.ExtractTinyCode(tinyURL)
-    secret := readSecret("Enter secret: ")
+	tiny := api.ExtractTinyCode(tinyURL)
+	secret := readSecret("Enter secret: ")
 
-    client := api.New(cfg)
+	client := api.New(cfg)
 
-    // authenticate presigned URL
-    downloadURL, filename, err := client.AuthDownload(tiny, secret)  
-    if err != nil {
-        fmt.Println("Download auth failed:", err)
-        return
-    }
+	// authenticate presigned URL (now returns isEncrypted flag)
+	downloadURL, filename, isEncrypted, err := client.AuthDownload(tiny, secret)
+	if err != nil {
+		fmt.Println("Download auth failed:", err)
+		return
+	}
 
-    // Start spinner
-    spinnerDone := make(chan bool)
-    downloadDone := make(chan error, 1)
-    
-    go showSpinner(spinnerDone, "Downloading")
+	// Start spinner
+	spinnerDone := make(chan bool)
+	downloadDone := make(chan error, 1)
 
-    // download object
-    go func() {
-        _, err := client.DownloadFile(downloadURL, filename)
-        downloadDone <- err
-    }()
+	spinnerMsg := "Downloading"
+	if isEncrypted {
+		spinnerMsg = "Downloading & Decrypting"
+	}
+	go showSpinner(spinnerDone, spinnerMsg)
 
-    // Wait for download
-    err = <-downloadDone
-    spinnerDone <- true
+	// Download (and decrypt if needed)
+	go func() {
+		if isEncrypted {
+			downloadDone <- downloadDecrypted(client, downloadURL, filename, secret)
+		} else {
+			_, err := client.DownloadFile(downloadURL, filename)
+			downloadDone <- err
+		}
+	}()
 
-    if err != nil {
-        fmt.Println("Download failed:", err)
-        return
-    }
+	// Wait for download
+	err = <-downloadDone
+	spinnerDone <- true
 
-    fmt.Println("\n✓ Downloaded:", filename)
+	if err != nil {
+		fmt.Println("Download failed:", err)
+		return
+	}
+
+	if isEncrypted {
+		fmt.Println("\n🔓 Decrypted & Downloaded:", filename)
+	} else {
+		fmt.Println("\n✓ Downloaded:", filename)
+	}
+}
+
+// downloadDecrypted downloads ciphertext, decrypts it, and saves to file
+func downloadDecrypted(client *api.Client, url, filename, secret string) error {
+	// Download encrypted bytes
+	ciphertext, err := client.DownloadBytes(url)
+	if err != nil {
+		return fmt.Errorf("download failed: %w", err)
+	}
+
+	// Derive key from secret
+	key, err := crypto.DeriveKey(secret)
+	if err != nil {
+		return fmt.Errorf("failed to derive key: %w", err)
+	}
+
+	// Decrypt
+	plaintext, err := crypto.Decrypt(ciphertext, key)
+	if err != nil {
+		return err // Error already descriptive
+	}
+
+	// Write to file
+	if err := os.WriteFile(filename, plaintext, 0644); err != nil {
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+
+	return nil
 }
 
 //
@@ -334,6 +447,7 @@ func handlePull(cfg *config.Config, tinyURL string) {
 //  LIST
 // ------------------------------------------------------------
 //
+
 func handleList(cfg *config.Config) {
 	client := api.New(cfg)
 
@@ -348,14 +462,19 @@ func handleList(cfg *config.Config) {
 		return
 	}
 
-	fmt.Printf("%-16s %-20s %-12s %-24s\n", "ID", "Filename", "Size", "Expires")
-	fmt.Println(strings.Repeat("-", 70))
+	fmt.Printf("%-16s %-20s %-12s %-6s %-24s\n", "ID", "Filename", "Size", "E2E", "Expires")
+	fmt.Println(strings.Repeat("-", 80))
 
 	for _, f := range files {
-		fmt.Printf("%-10s %-20s %-12s %-24s\n",
+		e2eFlag := ""
+		if f.IsEncrypted {
+			e2eFlag = "🔒"
+		}
+		fmt.Printf("%-10s %-20s %-12s %-6s %-24s\n",
 			f.TinyCode,
-			f.Filename,
+			truncate(f.Filename, 20),
 			humanSize(f.SizeBytes),
+			e2eFlag,
 			f.ExpiresAt,
 		)
 	}
@@ -366,6 +485,14 @@ func handleList(cfg *config.Config) {
 //  HELPER FUNCS
 // ------------------------------------------------------------
 //
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
+
 func generateDeviceName(email string) string {
 	prefix := strings.Split(email, "@")[0]
 	prefix = strings.Split(prefix, ".")[0]
@@ -418,7 +545,7 @@ func humanSize(n int64) string {
 
 func deleteJson() {
 	// DELETE CONFIG
-	configFile := config.Path() 
+	configFile := config.Path()
 	os.Remove(configFile)
 	fmt.Println("Logged out. API key cleared.")
 }
@@ -442,19 +569,19 @@ func readPassword() string {
 }
 
 func showSpinner(done chan bool, message string) {
-    spinners := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-    i := 0
-    for {
-        select {
-        case <-done:
-            fmt.Print("\r \r") // Clear the spinner line
-            return
-        default:
-            fmt.Printf("\r%s %s", spinners[i%len(spinners)], message)
-            i++
-            time.Sleep(100 * time.Millisecond)
-        }
-    }
+	spinners := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	i := 0
+	for {
+		select {
+		case <-done:
+			fmt.Print("\r \r") // Clear the spinner line
+			return
+		default:
+			fmt.Printf("\r%s %s", spinners[i%len(spinners)], message)
+			i++
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 }
 
 func printHelp() {
@@ -462,13 +589,18 @@ func printHelp() {
 (c) Bucket Labs 2025 
 
 Commands:
-  bucket login   	       	Login 
-  bucket logout 		Logout 
-  bucket account 		View account info
-  bucket push <file>        	Upload a file
-  bucket pull <bURL>    	Download a file
-  bucket list               	List uploaded files
-  bucket del <id>		Delete file 
+  bucket login                    Login 
+  bucket logout                   Logout 
+  bucket account                  View account info
+  bucket push <file>              Upload a file without client-side encryption
+  bucket push <file> --encrypt    Encrypt on this device, then upload
+  bucket pull <bURL>              Download a file
+  bucket list                     List uploaded files
+  bucket del <id>                 Delete file 
+
+Encryption:
+  Use --encrypt to encrypt on this device with AES-256-GCM before upload.
+  Without --encrypt, the file is uploaded as-is and can be read by Bucket Labs.
 
 You must first create an account: https://bucketlabs.org/auth`)
 }
